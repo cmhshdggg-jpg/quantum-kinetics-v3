@@ -1,0 +1,273 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>进阶手势交互 | 神经元光感特效 V3</title>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #030305; font-family: 'Courier New', Courier, monospace; user-select: none; }
+        #canvas { position: absolute; top: 0; left: 0; width: 100vw; height: 100vh; z-index: 2; }
+        video { position: absolute; top: 0; left: 0; width: 100vw; height: 100vh; object-fit: cover; transform: scaleX(-1); opacity: 0.1; z-index: 1; filter: grayscale(100%) contrast(120%); }
+        #ui { position: absolute; top: 30px; left: 30px; z-index: 3; color: #0ff; text-shadow: 0 0 10px #0ff; pointer-events: none; transition: color 0.3s, text-shadow 0.3s; }
+        .glitch { font-size: 28px; font-weight: 900; letter-spacing: 3px; }
+        .sub { font-size: 14px; margin-top: 8px; opacity: 0.8; letter-spacing: 1px; }
+        .data-panel { margin-top: 20px; font-size: 12px; opacity: 0.6; line-height: 1.5; }
+        
+        /* 握拳时的 UI 样式切换 */
+        body.is-fist #ui { color: #f0f; text-shadow: 0 0 15px #f0f; }
+    </style>
+    <!-- 引入 MediaPipe -->
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+</head>
+<body>
+    <div id="ui">
+        <div class="glitch">QUANTUM KINETICS // V3.0</div>
+        <div class="sub" id="status">SYS.INIT... CALIBRATING OPTICS</div>
+        <div class="data-panel">
+            MODE: <span id="mode-text">SEARCHING</span><br>
+            VELOCITY: <span id="vel-text">0.00</span>
+        </div>
+    </div>
+    <video id="video" autoplay playsinline></video>
+    <canvas id="canvas"></canvas>
+
+    <script>
+        const videoElement = document.getElementById('video');
+        const canvas = document.getElementById('canvas');
+        const ctx = canvas.getContext('2d', { alpha: false });
+        const statusText = document.getElementById('status');
+        const modeText = document.getElementById('mode-text');
+        const velText = document.getElementById('vel-text');
+
+        function resize() { canvas.width = window.innerWidth; canvas.height = window.innerHeight; }
+        window.addEventListener('resize', resize); resize();
+
+        // 核心变量
+        let particles = [];
+        let handData = {
+            active: false,
+            isFist: false,
+            fingertips: [], // 记录指尖坐标
+            palm: { x: -1000, y: -1000 }, // 掌心平滑坐标
+            rawPalm: { x: -1000, y: -1000 },
+            vx: 0, vy: 0 // 手掌移动速度（用于风力）
+        };
+        
+        // 平滑插值函数
+        const lerp = (start, end, amt) => (1 - amt) * start + amt * end;
+
+        class Particle {
+            constructor(x, y, isExplosion = false) {
+                this.x = x; 
+                this.y = y;
+                // 爆炸拥有更高初始速度
+                const speed = isExplosion ? (Math.random() * 25 + 10) : (Math.random() * 4 + 1);
+                const angle = Math.random() * Math.PI * 2;
+                this.vx = Math.cos(angle) * speed;
+                this.vy = Math.sin(angle) * speed;
+                
+                this.life = 1.0;
+                this.decay = isExplosion ? (Math.random() * 0.02 + 0.015) : (Math.random() * 0.01 + 0.005);
+                this.size = Math.random() * 2.5 + 1;
+                this.hue = handData.isFist ? 300 : 180; // 拳头为紫红(300)，布为青蓝(180)
+                if (isExplosion) this.hue = 50; // 爆炸为金色
+            }
+            update() {
+                // 如果是握拳状态，受到黑洞引力
+                if (handData.active && handData.isFist) {
+                    let dx = handData.palm.x - this.x;
+                    let dy = handData.palm.y - this.y;
+                    let dist = Math.sqrt(dx*dx + dy*dy);
+                    if (dist > 5) {
+                        let force = 1500 / (dist * dist); // 引力公式
+                        this.vx += (dx / dist) * force;
+                        this.vy += (dy / dist) * force;
+                    }
+                    this.hue = lerp(this.hue, 300, 0.1); // 颜色渐变到紫红
+                } else {
+                    // 布状态：受到手掌挥动（风力）的影响
+                    if (handData.active) {
+                        let dx = handData.palm.x - this.x;
+                        let dy = handData.palm.y - this.y;
+                        let dist = Math.sqrt(dx*dx + dy*dy);
+                        if (dist < 300) {
+                            this.vx += handData.vx * 0.05 * (1 - dist/300);
+                            this.vy += handData.vy * 0.05 * (1 - dist/300);
+                        }
+                    }
+                    this.hue = lerp(this.hue, 180, 0.05); // 渐变回青蓝
+                }
+
+                // 阻力
+                this.vx *= handData.isFist ? 0.95 : 0.92; 
+                this.vy *= handData.isFist ? 0.95 : 0.92;
+                
+                this.x += this.vx; 
+                this.y += this.vy;
+                this.life -= this.decay;
+            }
+            draw(ctx) {
+                ctx.beginPath();
+                ctx.arc(this.x, this.y, this.size, 0, Math.PI * 2);
+                ctx.fillStyle = `hsla(${this.hue}, 100%, 60%, ${this.life})`;
+                ctx.fill();
+            }
+        }
+
+        // 触发爆炸特效
+        function triggerExplosion(x, y) {
+            for (let i = 0; i < 80; i++) {
+                particles.push(new Particle(x, y, true));
+            }
+        }
+
+        function animate() {
+            // 拖尾效果：不用 clearRect，用半透明黑色填充
+            ctx.globalCompositeOperation = 'source-over';
+            ctx.fillStyle = 'rgba(3, 3, 5, 0.25)'; 
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+            // 开启光学叠加高亮
+            ctx.globalCompositeOperation = 'lighter';
+
+            if (handData.active) {
+                // 计算手掌平滑移动及速度 (风力模拟)
+                let lastX = handData.palm.x;
+                let lastY = handData.palm.y;
+                handData.palm.x = lerp(handData.palm.x, handData.rawPalm.x, 0.2);
+                handData.palm.y = lerp(handData.palm.y, handData.rawPalm.y, 0.2);
+                handData.vx = handData.palm.x - lastX;
+                handData.vy = handData.palm.y - lastY;
+                
+                let velMag = Math.sqrt(handData.vx**2 + handData.vy**2);
+                velText.innerText = velMag.toFixed(2);
+
+                if (!handData.isFist) {
+                    // 布 (张开)：在五个指尖生成粒子
+                    handData.fingertips.forEach(tip => {
+                        for(let i=0; i<2; i++) particles.push(new Particle(tip.x, tip.y));
+                        // 绘制指尖光晕
+                        ctx.beginPath();
+                        ctx.arc(tip.x, tip.y, 6, 0, Math.PI*2);
+                        ctx.fillStyle = 'rgba(0, 255, 255, 0.5)';
+                        ctx.fill();
+                    });
+                } else {
+                    // 拳头：在掌心生成引力核心
+                    ctx.beginPath();
+                    ctx.arc(handData.palm.x, handData.palm.y, 20 + Math.random()*10, 0, Math.PI*2);
+                    ctx.fillStyle = 'rgba(255, 0, 255, 0.3)';
+                    ctx.shadowBlur = 30; ctx.shadowColor = '#f0f';
+                    ctx.fill(); ctx.shadowBlur = 0;
+                }
+            }
+
+            // 更新和绘制粒子，附带神经连线 (Plexus)
+            for (let i = particles.length - 1; i >= 0; i--) {
+                let p = particles[i];
+                p.update();
+                p.draw(ctx);
+                
+                // 优化后的 Plexus：只对相邻的一小部分粒子进行连线，提升性能与美感
+                let connectLimit = 4; 
+                let connected = 0;
+                for (let j = i - 1; j >= 0 && connected < connectLimit; j--) {
+                    let p2 = particles[j];
+                    let dx = p.x - p2.x, dy = p.y - p2.y;
+                    let dist = Math.sqrt(dx*dx + dy*dy);
+                    if (dist < 60) {
+                        ctx.beginPath();
+                        ctx.moveTo(p.x, p.y);
+                        ctx.lineTo(p2.x, p2.y);
+                        // 动态颜色：根据状态决定连线颜色
+                        let alpha = p.life * (1 - dist/60) * 0.5;
+                        ctx.strokeStyle = `hsla(${p.hue}, 100%, 60%, ${alpha})`;
+                        ctx.lineWidth = 1;
+                        ctx.stroke();
+                        connected++;
+                    }
+                }
+                if (p.life <= 0) particles.splice(i, 1);
+            }
+            requestAnimationFrame(animate);
+        }
+        animate();
+
+        // ----------------- MediaPipe 手势识别逻辑 -----------------
+        const hands = new window.Hands({locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`});
+        hands.setOptions({ 
+            maxNumHands: 1, 
+            modelComplexity: 1, 
+            minDetectionConfidence: 0.7, 
+            minTrackingConfidence: 0.7 
+        });
+
+        hands.onResults((results) => {
+            if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+                handData.active = true;
+                const landmarks = results.multiHandLandmarks[0];
+                
+                // 转换坐标 (镜像)
+                const getCoords = (lm) => ({ x: (1 - lm.x) * canvas.width, y: lm.y * canvas.height });
+                
+                // 获取手腕、掌心、指尖
+                const wrist = getCoords(landmarks[0]);
+                handData.rawPalm = getCoords(landmarks[9]); // 中指根部作为掌心
+                
+                // 提取指尖坐标: 大拇指(4), 食指(8), 中指(12), 无名指(16), 小拇指(20)
+                const tipIds = [4, 8, 12, 16, 20];
+                const baseIds = [2, 5, 9, 13, 17]; // 对应指根
+                
+                handData.fingertips = tipIds.map(id => getCoords(landmarks[id]));
+
+                // *** 核心逻辑：判断握拳还是张开 ***
+                let openFingers = 0;
+                for (let i = 1; i < 5; i++) { // 仅用4根手指判断（拇指判断较复杂，忽略）
+                    let tip = getCoords(landmarks[tipIds[i]]);
+                    let base = getCoords(landmarks[baseIds[i]]);
+                    // 如果指尖到手腕的距离 大于 指根到手腕的距离，说明手指是伸直的
+                    let distTip = Math.hypot(tip.x - wrist.x, tip.y - wrist.y);
+                    let distBase = Math.hypot(base.x - wrist.x, base.y - wrist.y);
+                    if (distTip > distBase * 1.2) openFingers++;
+                }
+
+                let currentIsFist = openFingers < 2; // 张开的手指少于2根判定为拳
+
+                // 状态切换检测：由拳 -> 布，触发爆炸
+                if (handData.isFist && !currentIsFist) {
+                    triggerExplosion(handData.palm.x, handData.palm.y);
+                }
+
+                handData.isFist = currentIsFist;
+
+                // 更新 UI
+                if (handData.isFist) {
+                    statusText.innerText = "LINK ACTIVE // GRAVITY FIELD: ON";
+                    modeText.innerText = "ROCK (ATTRACT)";
+                    document.body.classList.add('is-fist');
+                } else {
+                    statusText.innerText = "LINK ACTIVE // PARTICLE FLOW: ON";
+                    modeText.innerText = "PAPER (EMIT)";
+                    document.body.classList.remove('is-fist');
+                }
+
+            } else {
+                handData.active = false;
+                statusText.innerText = "SYS.STANDBY // WAITING FOR SENSOR DATA";
+                modeText.innerText = "SEARCHING";
+                velText.innerText = "0.00";
+            }
+        });
+
+        const camera = new window.Camera(videoElement, {
+            onFrame: async () => { await hands.send({image: videoElement}); },
+            width: 1280, height: 720
+        });
+        camera.start().catch(err => {
+            statusText.innerText = "SYS.ERROR: CAM PERMISSION DENIED";
+            statusText.style.color = "red";
+        });
+    </script>
+</body>
+</html>
